@@ -1,14 +1,19 @@
 """左右脑 —— 让逻辑与直觉碰撞，让智慧在对话中升华"""
-import os, json, threading, queue as Q
+import os, json, threading, queue as Q, time
 from flask import Flask, Response, request
 import anthropic
 
 app = Flask(__name__)
 
-MODEL    = os.getenv("APP_MODEL",          "shannon-auto")
 API_KEY  = os.getenv("ANTHROPIC_AUTH_TOKEN", "")
 BASE_URL = os.getenv("ANTHROPIC_BASE_URL",   "")
 CLI_VER  = os.getenv("CLAUDE_VERSION",       "2.1.84")
+
+# ── 角色模型分配（可通过环境变量覆盖） ────────────────────────────────────────
+LEFT_MODEL  = os.getenv("LEFT_MODEL",  "claude-haiku-4-5-20251001")  # 快速精确 → 左脑
+RIGHT_MODEL = os.getenv("RIGHT_MODEL", "claude-opus-4-6")            # 深度创意 → 右脑
+PEACE_MODEL = os.getenv("PEACE_MODEL", "claude-sonnet-4-6")          # 平衡综合 → 和事佬
+MBTI_MODEL  = os.getenv("MBTI_MODEL",  "claude-haiku-4-5-20251001")  # 并发16路，轻量
 
 def make_client():
     return anthropic.Anthropic(
@@ -86,16 +91,6 @@ MBTI_PERSONAS = {
 
 # ── 消息构建 ──────────────────────────────────────────────────────────────────
 
-def debate_prompt(question: str, history: list) -> str:
-    if not history:
-        return f"辩题：{question}\n\n请开始第一轮陈述你的核心观点。"
-    parts = [f"辩题：{question}", "", "── 辩论记录 ──"]
-    for t in history:
-        label = "【左脑】" if t["role"] == "left" else "【右脑】"
-        parts.append(f"\n{label}\n{t['content']}")
-    parts.append("\n── 请针对对方最新发言作出有力回应 ──")
-    return "\n".join(parts)
-
 def peace_prompt(question: str, history: list) -> str:
     parts = [f"辩题：{question}", "", "── 完整辩论记录 ──"]
     for t in history:
@@ -117,35 +112,79 @@ def debate():
     data = request.get_json(force=True)
     question = (data.get("question") or "").strip()
     rounds = max(1, min(8, int(data.get("rounds") or 3)))
+    # 前端可覆盖各角色模型，否则退回环境变量默认值
+    req_left_model  = data.get("left_model")  or LEFT_MODEL
+    req_right_model = data.get("right_model") or RIGHT_MODEL
+    req_peace_model = data.get("peace_model") or PEACE_MODEL
     if not question:
         return {"error": "请输入辩题"}, 400
 
     def generate():
-        history: list[dict] = []
+        yield ": ping\n\n"            # 立即刷新，防止代理在首包前超时
+        left_msgs:  list[dict] = []   # 左脑独立 session
+        right_msgs: list[dict] = []   # 右脑独立 session
+        history:    list[dict] = []   # 供和事佬汇总用
         try:
             client = make_client()
             for r in range(rounds):
-                for role, system in [("left", LEFT_PERSONA), ("right", RIGHT_PERSONA)]:
-                    yield f"data: {json.dumps({'e':'start','role':role,'round':r+1})}\n\n"
+                for role, system, role_model in [
+                    ("left",  LEFT_PERSONA,  req_left_model),
+                    ("right", RIGHT_PERSONA, req_right_model),
+                ]:
+                    my_msgs   = left_msgs  if role == "left"  else right_msgs
+                    opp_msgs  = right_msgs if role == "left"  else left_msgs
+                    opp_label = "右脑"     if role == "left"  else "左脑"
+
+                    # 构建本轮的 user 消息
+                    if not my_msgs:
+                        if not history:
+                            # 左脑首次陈述，无对手发言
+                            user_content = f"辩题：{question}\n\n请陈述你的核心观点。"
+                        else:
+                            # 右脑首次陈述，已知对方开场
+                            user_content = (
+                                f"辩题：{question}\n\n"
+                                f"{opp_label}刚才说：\n\n{history[-1]['content']}\n\n"
+                                f"请陈述你的观点并回应。"
+                            )
+                    else:
+                        # 后续回合：对方 session 最后一条 assistant 发言
+                        user_content = (
+                            f"{opp_label}刚才说：\n\n{opp_msgs[-1]['content']}\n\n"
+                            f"请有力回应。"
+                        )
+
+                    my_msgs.append({"role": "user", "content": user_content})
+
+                    _t0 = time.time()
+                    yield f"data: {json.dumps({'e':'start','role':role,'round':r+1,'model':role_model})}\n\n"
                     buf = ""
                     with client.messages.stream(
-                        model=MODEL, max_tokens=400, system=system,
-                        messages=[{"role": "user", "content": debate_prompt(question, history)}],
+                        model=role_model, max_tokens=400, system=system,
+                        messages=my_msgs,
                     ) as s:
                         for chunk in s.text_stream:
                             buf += chunk
                             yield f"data: {json.dumps({'e':'chunk','role':role,'t':chunk})}\n\n"
-                    history.append({"role": role, "content": buf})
-                    yield f"data: {json.dumps({'e':'end','role':role})}\n\n"
+                        _fin = s.get_final_message()
 
-            yield f"data: {json.dumps({'e':'start','role':'peace'})}\n\n"
+                    my_msgs.append({"role": "assistant", "content": buf})
+                    history.append({"role": role, "content": buf})
+                    _dur  = int((time.time() - _t0) * 1000)
+                    _ctx  = [{"role": m["role"], "text": m["content"][:300]} for m in my_msgs]
+                    yield f"data: {json.dumps({'e':'end','role':role,'round':r+1,'msg_id':_fin.id,'in_tok':_fin.usage.input_tokens,'out_tok':_fin.usage.output_tokens,'dur':_dur,'ctx':_ctx})}\n\n"
+
+            _t0 = time.time()
+            yield f"data: {json.dumps({'e':'start','role':'peace','model':req_peace_model})}\n\n"
             with client.messages.stream(
-                model=MODEL, max_tokens=700, system=PEACE_PERSONA,
+                model=req_peace_model, max_tokens=700, system=PEACE_PERSONA,
                 messages=[{"role": "user", "content": peace_prompt(question, history)}],
             ) as s:
                 for chunk in s.text_stream:
                     yield f"data: {json.dumps({'e':'chunk','role':'peace','t':chunk})}\n\n"
-            yield f"data: {json.dumps({'e':'done'})}\n\n"
+                _fin = s.get_final_message()
+            _dur = int((time.time() - _t0) * 1000)
+            yield f"data: {json.dumps({'e':'done','msg_id':_fin.id,'in_tok':_fin.usage.input_tokens,'out_tok':_fin.usage.output_tokens,'dur':_dur})}\n\n"
         except Exception as ex:
             yield f"data: {json.dumps({'e':'error','msg':str(ex)})}\n\n"
 
@@ -157,6 +196,7 @@ def debate():
 def mbti():
     data = request.get_json(force=True)
     question = (data.get("question") or "").strip()
+    req_mbti_model = data.get("mbti_model") or MBTI_MODEL
     if not question:
         return {"error": "请输入问题"}, 400
 
@@ -175,7 +215,7 @@ def mbti():
                         client = make_client()
                         buf = ""
                         with client.messages.stream(
-                            model=MODEL, max_tokens=300, system=system,
+                            model=req_mbti_model, max_tokens=300, system=system,
                             messages=[{"role": "user", "content": question}],
                         ) as s:
                             for chunk in s.text_stream:
@@ -462,6 +502,97 @@ strong.md-h {
 }
 strong.md-h:first-child { margin-top: 0; }
 
+/* ── model selector ── */
+.model-row {
+  display: flex; gap: 10px; margin-top: 10px;
+  align-items: center; flex-wrap: wrap;
+}
+.model-item {
+  display: flex; align-items: center; gap: 5px;
+  font-size: .82rem;
+}
+.model-item label { color: var(--muted); white-space: nowrap; }
+.model-item select {
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 6px; color: var(--text); font-size: .82rem;
+  padding: 4px 8px; outline: none; cursor: pointer;
+  transition: border-color .2s;
+}
+.model-item select:focus { border-color: var(--left); }
+.model-item select.sel-left  { border-left: 2px solid var(--left); }
+.model-item select.sel-right { border-left: 2px solid var(--right); }
+.model-item select.sel-peace { border-left: 2px solid var(--peace); }
+.model-item select.sel-mbti  { border-left: 2px solid var(--analyst); }
+
+/* ── timeline ── */
+.timeline {
+  max-width: 720px; margin: 6px auto 0; padding: 0 24px;
+  display: flex; align-items: stretch; gap: 3px; min-height: 24px;
+  overflow: hidden;
+}
+.tl-seg {
+  border-radius: 4px; padding: 0 6px;
+  display: flex; align-items: center; justify-content: center;
+  font-size: .68rem; font-weight: 600; white-space: nowrap;
+  overflow: hidden; min-width: 0; flex: 1;
+}
+.tl-seg.pending { flex: 0 0 24px; }
+.tl-seg.left  { background: var(--left-dim);  border: 1px solid var(--left);  color: var(--left); }
+.tl-seg.right { background: var(--right-dim); border: 1px solid var(--right); color: var(--right); }
+.tl-seg.peace { background: var(--peace-dim); border: 1px solid var(--peace); color: var(--peace); }
+.tl-seg.pending { animation: tl-pulse .9s ease-in-out infinite; }
+@keyframes tl-pulse { 0%,100%{opacity:.4} 50%{opacity:1} }
+
+/* ── msg meta & inspector ── */
+.msg-meta {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin-top: 7px; font-size: .68rem; color: var(--muted); font-family: monospace;
+}
+.msg-id { opacity: .65; }
+.inspect-btn {
+  background: none; border: 1px solid var(--border); color: var(--muted);
+  border-radius: 4px; padding: 1px 7px; font-size: .75rem; cursor: pointer;
+  opacity: 0; transition: opacity .15s; margin-left: auto;
+}
+.msg-card:hover .inspect-btn { opacity: 1; }
+.inspect-btn.open { opacity: 1; color: var(--left); border-color: var(--left); }
+.inspect-drawer {
+  display: none; margin-top: 10px;
+  background: rgba(255,255,255,.025); border: 1px solid var(--border);
+  border-radius: 8px; padding: 12px; font-size: .74rem;
+  font-family: monospace; line-height: 1.65;
+}
+.inspect-drawer.open { display: block; }
+.i-kv { display: flex; gap: 8px; margin-bottom: 4px; }
+.i-kv .k { color: var(--muted); flex-shrink: 0; min-width: 80px; }
+.i-kv .v { color: var(--text); word-break: break-all; }
+.i-sep { border: none; border-top: 1px solid var(--border); margin: 8px 0; }
+.i-msg { margin-bottom: 5px; padding: 5px 8px; border-radius: 4px; }
+.i-msg.user      { border-left: 2px solid var(--muted);  background: rgba(255,255,255,.02); }
+.i-msg.assistant { border-left: 2px solid var(--left);   background: rgba(88,166,255,.04); }
+.i-role { font-size: .62rem; color: var(--muted); text-transform: uppercase; margin-bottom: 3px; }
+.i-text { color: var(--text); white-space: pre-wrap; word-break: break-word; }
+
+/* ── peace inspector ── */
+.peace-meta {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin-top: 12px; font-size: .68rem; color: var(--muted); font-family: monospace;
+}
+.peace-inspect-btn {
+  background: none; border: 1px solid var(--border); color: var(--muted);
+  border-radius: 4px; padding: 1px 7px; font-size: .75rem; cursor: pointer;
+  opacity: 0; transition: opacity .15s; margin-left: auto;
+}
+.peace-card:hover .peace-inspect-btn { opacity: 1; }
+.peace-inspect-btn.open { opacity: 1; color: var(--peace); border-color: var(--peace); }
+
+/* ── model badge ── */
+.model-badge {
+  font-size: .68rem; font-weight: 400;
+  color: var(--muted); letter-spacing: .02em;
+  margin-left: 5px; vertical-align: middle;
+}
+
 /* ── cursor ── */
 .cursor {
   display: inline-block; width: 2px; height: 1em;
@@ -495,6 +626,32 @@ strong.md-h:first-child { margin-top: 0; }
 
 例：人工智能会让人类变懒吗？
 例：幸福更依赖物质还是精神？"></textarea>
+    <div class="model-row">
+      <div class="model-item">
+        <label>🔵 左脑</label>
+        <select id="d-left-model" class="sel-left">
+          <option value="claude-haiku-4-5-20251001" selected>Haiku 4.5</option>
+          <option value="claude-sonnet-4-6">Sonnet 4.6</option>
+          <option value="claude-opus-4-6">Opus 4.6</option>
+        </select>
+      </div>
+      <div class="model-item">
+        <label>🟠 右脑</label>
+        <select id="d-right-model" class="sel-right">
+          <option value="claude-haiku-4-5-20251001">Haiku 4.5</option>
+          <option value="claude-sonnet-4-6">Sonnet 4.6</option>
+          <option value="claude-opus-4-6" selected>Opus 4.6</option>
+        </select>
+      </div>
+      <div class="model-item">
+        <label>🕊️ 和事佬</label>
+        <select id="d-peace-model" class="sel-peace">
+          <option value="claude-haiku-4-5-20251001">Haiku 4.5</option>
+          <option value="claude-sonnet-4-6" selected>Sonnet 4.6</option>
+          <option value="claude-opus-4-6">Opus 4.6</option>
+        </select>
+      </div>
+    </div>
     <div class="form-row">
       <span class="rounds-label">辩论回合</span>
       <input type="number" id="d-rounds" value="3" min="1" max="8">
@@ -503,6 +660,7 @@ strong.md-h:first-child { margin-top: 0; }
   </div>
 
   <div id="d-status" class="status-bar"></div>
+  <div class="timeline" id="d-timeline"></div>
 
   <div class="arena" id="d-arena"></div>
 
@@ -511,11 +669,13 @@ strong.md-h:first-child { margin-top: 0; }
       <div class="peace-header">
         <div class="avatar peace">🕊️</div>
         <div>
-          <div class="peace-title">和事佬</div>
+          <div class="peace-title">和事佬<span class="model-badge" id="d-peace-model-badge"></span></div>
           <div class="peace-sub">综合双方，寻找更高的智慧</div>
         </div>
       </div>
       <div class="peace-text" id="d-peace-text"></div>
+      <div class="peace-meta" id="d-peace-meta"></div>
+      <div class="inspect-drawer" id="d-peace-drawer"></div>
     </div>
   </div>
 </div>
@@ -528,6 +688,14 @@ strong.md-h:first-child { margin-top: 0; }
 例：你害怕死亡吗？
 例：钱和自由，你选哪个？"></textarea>
     <div class="form-row">
+      <div class="model-item">
+        <label>🎭 模型</label>
+        <select id="m-model" class="sel-mbti">
+          <option value="claude-haiku-4-5-20251001" selected>Haiku 4.5</option>
+          <option value="claude-sonnet-4-6">Sonnet 4.6</option>
+          <option value="claude-opus-4-6">Opus 4.6</option>
+        </select>
+      </div>
       <button class="btn-start" id="m-btn" onclick="startMbti()" style="margin-left:auto">全员回答 🎭</button>
     </div>
   </div>
@@ -571,6 +739,16 @@ function switchTab(tab) {
 
 // ── 辩论 ──────────────────────────────────────────────────────────────────────
 let dCurText=null, dCurCursor=null, dPeaceCursor=null, dLastRound=0;
+let dCurCard=null, dCurTlSeg=null, dTlStart=0;
+
+function toggleInspect(btn) {
+  const drawer = btn.closest('.msg-card')
+    ? btn.closest('.msg-card').querySelector('.inspect-drawer')
+    : document.getElementById('d-peace-drawer');
+  const open = drawer.classList.toggle('open');
+  btn.classList.toggle('open', open);
+  btn.textContent = open ? '✕' : '⋯';
+}
 
 function startDebate() {
   const q = document.getElementById('d-q').value.trim();
@@ -578,14 +756,23 @@ function startDebate() {
   if (!q) { document.getElementById('d-q').focus(); setStatus('d-status','⚠️ 请输入一个问题','error'); return; }
 
   document.getElementById('d-arena').innerHTML='';
+  document.getElementById('d-timeline').innerHTML='';
   document.getElementById('d-peace-wrap').style.display='none';
   document.getElementById('d-peace-text').textContent='';
+  document.getElementById('d-peace-meta').innerHTML='';
+  document.getElementById('d-peace-drawer').innerHTML='';
+  document.getElementById('d-peace-drawer').classList.remove('open');
   dCurText=null; dCurCursor=null; dPeaceCursor=null; dLastRound=0;
+  dCurCard=null; dCurTlSeg=null; dTlStart=0;
   document.getElementById('d-btn').disabled=true;
   setStatus('d-status','⚡ 正在准备辩论……','active');
 
   fetch('/debate',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({question:q,rounds})})
+    body:JSON.stringify({question:q,rounds,
+      left_model:  document.getElementById('d-left-model').value,
+      right_model: document.getElementById('d-right-model').value,
+      peace_model: document.getElementById('d-peace-model').value,
+    })})
   .then(r=>{
     const reader=r.body.getReader(), dec=new TextDecoder(); let buf='';
     function pump(){ reader.read().then(({done,value})=>{
@@ -600,9 +787,39 @@ function startDebate() {
 
 const D_ROLES={left:{label:'左脑',emoji:'🔵',cls:'left'},right:{label:'右脑',emoji:'🟠',cls:'right'}};
 
+const MODEL_SHORTNAMES = {
+  'claude-haiku-4-5-20251001': 'Haiku 4.5',
+  'claude-sonnet-4-6': 'Sonnet 4.6',
+  'claude-opus-4-6': 'Opus 4.6',
+};
+function shortModel(m) { return MODEL_SHORTNAMES[m] || m; }
+
+function buildInspectHTML(ev) {
+  const rows = [
+    ['message id', `<span class="msg-id">${ev.msg_id||'—'}</span>`],
+    ['input tokens', ev.in_tok],
+    ['output tokens', ev.out_tok],
+    ['duration', `${(ev.dur/1000).toFixed(2)}s`],
+    ['context turns', Math.floor((ev.ctx||[]).filter(m=>m.role==='assistant').length)],
+  ].map(([k,v])=>`<div class="i-kv"><span class="k">${k}</span><span class="v">${v}</span></div>`).join('');
+  const msgs = (ev.ctx||[]).map(m=>`
+    <div class="i-msg ${m.role}">
+      <div class="i-role">${m.role}</div>
+      <div class="i-text">${m.text.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}</div>
+    </div>`).join('');
+  return `${rows}<hr class="i-sep">${msgs}`;
+}
+
 function debateEvent(ev) {
   const arena=document.getElementById('d-arena');
   if(ev.e==='start'){
+    // ── 时间轴段（D）──
+    const seg=document.createElement('div');
+    seg.className=`tl-seg ${ev.role==='peace'?'peace':ev.role} pending`;
+    seg.textContent = ev.role==='left'?'L':ev.role==='right'?'R':'🕊️';
+    document.getElementById('d-timeline').appendChild(seg);
+    dCurTlSeg=seg; dTlStart=Date.now();
+
     if(ev.role!=='peace'){
       if(ev.round!==dLastRound){
         dLastRound=ev.round;
@@ -612,21 +829,28 @@ function debateEvent(ev) {
       const r=D_ROLES[ev.role];
       const card=document.createElement('div'); card.className='msg-card';
       card.innerHTML=`<div class="avatar ${r.cls}">${r.emoji}</div>
-        <div class="msg-body"><div class="msg-name ${r.cls}">${r.label}</div><div class="msg-text"></div></div>`;
+        <div class="msg-body">
+          <div class="msg-name ${r.cls}">${r.label}<span class="model-badge">${shortModel(ev.model)}</span></div>
+          <div class="msg-text"></div>
+          <div class="msg-meta" style="display:none"></div>
+          <div class="inspect-drawer"></div>
+        </div>
+        <button class="inspect-btn" onclick="toggleInspect(this)" title="查看调用详情">⋯</button>`;
       arena.appendChild(card);
-      card.scrollIntoView({behavior:'smooth',block:'nearest'});  // 新卡出现时仅滚一次
+      dCurCard=card;
       dCurText=card.querySelector('.msg-text');
       dCurCursor=document.createElement('span'); dCurCursor.className='cursor';
       dCurText.appendChild(dCurCursor);
       setStatus('d-status',`💭 第 ${ev.round} 回合 · ${r.label} 发言中……`,'active');
     } else {
       document.getElementById('d-peace-wrap').style.display='';
+      document.getElementById('d-peace-model-badge').textContent = shortModel(ev.model);
       const pt=document.getElementById('d-peace-text');
       dPeaceCursor=document.createElement('span'); dPeaceCursor.className='cursor';
       pt.appendChild(dPeaceCursor);
       setStatus('d-status','🕊️ 和事佬正在综合……','active');
-      document.getElementById('d-peace-wrap').scrollIntoView({behavior:'smooth',block:'start'});
     }
+
   } else if(ev.e==='chunk'){
     if(ev.role==='peace'){
       const pt=document.getElementById('d-peace-text');
@@ -634,22 +858,67 @@ function debateEvent(ev) {
     } else if(dCurText){
       dCurText.insertBefore(document.createTextNode(ev.t),dCurCursor);
     }
-    // 流式输出期间不追随，让用户安静阅读
+
   } else if(ev.e==='end'){
+    // ── 时间轴完成（D）──
+    const dur = Date.now() - dTlStart;
+    if(dCurTlSeg){
+      dCurTlSeg.classList.remove('pending');
+      dCurTlSeg.style.flex = Math.max(dur / 100, 1).toFixed(1);
+      const lbl = ev.role==='left'?'左脑':'右脑';
+      dCurTlSeg.textContent = `${lbl} ${(dur/1000).toFixed(1)}s`;
+      dCurTlSeg=null;
+    }
+    // ── 渲染正文 ──
     if(dCurCursor){dCurCursor.remove();dCurCursor=null;}
     if(dCurText){dCurText.innerHTML=renderMd(dCurText.textContent);dCurText=null;}
+    // ── Meta（A）──
+    if(dCurCard){
+      const meta=dCurCard.querySelector('.msg-meta');
+      meta.style.display='';
+      meta.innerHTML=`<span class="msg-id">${ev.msg_id||''}</span><span>·</span>`+
+        `<span>${ev.in_tok} in · ${ev.out_tok} out</span><span>·</span>`+
+        `<span>${(ev.dur/1000).toFixed(2)}s</span>`;
+      // ── Inspector（C）──
+      dCurCard.querySelector('.inspect-drawer').innerHTML = buildInspectHTML(ev);
+      dCurCard=null;
+    }
+
   } else if(ev.e==='done'){
+    // ── 时间轴完成和事佬（D）──
+    const dur = Date.now() - dTlStart;
+    if(dCurTlSeg){
+      dCurTlSeg.classList.remove('pending');
+      dCurTlSeg.style.flex = Math.max(dur / 100, 1).toFixed(1);
+      dCurTlSeg.textContent = `和事佬 ${(dur/1000).toFixed(1)}s`;
+      dCurTlSeg=null;
+    }
     if(dPeaceCursor){dPeaceCursor.remove();dPeaceCursor=null;}
     const pt=document.getElementById('d-peace-text');
     pt.innerHTML=renderMd(pt.textContent);
+    // ── 和事佬 Meta（A）+ Inspector（C）──
+    const pm = document.getElementById('d-peace-meta');
+    pm.innerHTML=`<span class="msg-id">${ev.msg_id||''}</span><span>·</span>`+
+      `<span>${ev.in_tok} in · ${ev.out_tok} out</span><span>·</span>`+
+      `<span>${(ev.dur/1000).toFixed(2)}s</span>`+
+      `<button class="peace-inspect-btn" onclick="togglePeaceInspect(this)" title="查看调用详情">⋯</button>`;
     setStatus('d-status','✅ 辩论结束','done');
     document.getElementById('d-btn').disabled=false;
     document.getElementById('d-btn').textContent='再辩一轮 ⚡';
+
   } else if(ev.e==='error'){
     if(dCurCursor)dCurCursor.remove(); if(dPeaceCursor)dPeaceCursor.remove();
+    if(dCurTlSeg){dCurTlSeg.classList.remove('pending');dCurTlSeg=null;}
     setStatus('d-status','❌ '+ev.msg,'error');
     document.getElementById('d-btn').disabled=false;
   }
+}
+
+function togglePeaceInspect(btn) {
+  const drawer = document.getElementById('d-peace-drawer');
+  const open = drawer.classList.toggle('open');
+  btn.classList.toggle('open', open);
+  btn.textContent = open ? '✕' : '⋯';
 }
 
 document.getElementById('d-q').addEventListener('keydown',e=>{
@@ -713,7 +982,7 @@ function startMbti() {
   setStatus('m-status', '⚡ 16 个人格同时思考中……', 'active');
 
   fetch('/mbti', {method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({question: q})})
+    body: JSON.stringify({question: q, mbti_model: document.getElementById('m-model').value})})
   .then(r => {
     const reader = r.body.getReader(), dec = new TextDecoder(); let buf = '';
     function pump() { reader.read().then(({done: d, value}) => {
